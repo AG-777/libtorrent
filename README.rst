@@ -56,3 +56,84 @@ libtorrent package versions in linux distributions, on repology_.
 .. __: docs/building.rst
 .. __: docs/python_binding.rst
 
+uTP Performance & Reliability Improvements (Fork)
+=================================================
+
+This fork stays 100% BEP 29 wire-compatible with standard uTP peers while
+fixing several protocol bugs, IPv6/VPN path-MTU issues, sudden disconnects,
+and high-BDP throughput bottlenecks.
+
+Socket I/O & Buffering
+----------------------
+
+* **Automatic UDP socket buffers:** When ``send_socket_buffer_size`` or
+  ``recv_socket_buffer_size`` is left at ``0``, the shared UDP socket
+  automatically requests ``4 MiB`` (falling back to ``2 MiB`` / ``1 MiB``)
+  instead of overflowing tiny OS defaults (such as 64 KiB on Windows).
+* **Batched UDP reads & bounded event turns:** ``udp_socket::read()`` drains up
+  to 16 packets per call and ``session_impl::on_udp_packet()`` yields after 64
+  packets so deferred ACKs and upper-layer read/write handlers flush promptly.
+* **Faster Windows writable polling & packet pool:** Reduced Windows UDP
+  ``poll_writable()`` retry backoff from a fixed 100 ms to 1 ms exponential
+  (max 20 ms) and enlarged ``packet_slab`` cache from 10 to 512 packets with
+  proportional decay.
+* **Larger default uTP receive window:** Raised default ``utp_stream`` receive
+  buffer capacity from ``1 MiB`` to ``8 MiB`` (on-demand allocation, with
+  ``receive_buffer_size`` socket option support and reorder window clamped to
+  16,384 packets).
+
+IPv6 & Path-MTU Discovery
+-------------------------
+
+* **IPv6 Don't-Fragment support:** Added ``dont_fragment_v6``
+  (``IPV6_DONTFRAG`` on Windows/BSD/macOS and ``IPV6_MTU_DISCOVER``
+  ``PROBE``/``DONT`` on Linux) so IPv6 PMTU probes actually detect lower-MTU
+  hops instead of silently source-fragmenting every packet.
+* **Bound interface/route MTU awareness:** Propagates the OS route/interface
+  MTU into ``utp_socket_manager::mtu_for_dest()`` (so VPN tunnels such as
+  1280-MTU WireGuard/AmneziaWG start directly at 1252 B IPv4 / 1232 B IPv6) and
+  uses RFC 8200 minimum IPv6 payload (1232 B) / 1200 B IPv4 as the initial
+  floor.
+* **Safe tail-isolated MTU probes & packet splitting:** Holds new payload
+  behind an in-flight MTU probe (up to 3 failed probes, ``>= 32 B`` gap) and
+  splits oversized packets cleanly on ``EMSGSIZE`` or probe timeout instead of
+  relying on fragmentation or dropping the connection; ``update_mtu_limits()``
+  no longer raises ``m_mtu_ceiling`` back to a failing size.
+
+Congestion Control, Pacing & Clocking
+-------------------------------------
+
+* **IW10 & smoother ACK clocking:** Raised initial ``m_cwnd`` from 1 MSS to
+  10 MSS, sends an ACK at least every 4 ``ST_DATA`` packets (and immediately on
+  out-of-order / gap-filling packets), reports the minimum ``m_reply_micro``
+  across coalesced bursts, and shortened ``timestamp_history`` from 20 to 4
+  minutes.
+* **Sender-side token-bucket pacing:** Paces outgoing packets at
+  ``2.0x cwnd/RTT`` in slow start and ``1.25x cwnd/RTT`` in congestion
+  avoidance via a 1 ms timer, with burst capacity scaled for coarse OS timers
+  (such as 15.6 ms on Windows) so pacing never caps throughput.
+* **High-BDP LEDBAT fixes:** Fixed ``cwnd_saturated`` starvation under pacing,
+  clamped negative ``delay_factor`` at ``-1.0``, scaled linear
+  ``effective_gain`` to ``cwnd / 8`` (capped at ``2 MiB/RTT``), capped
+  ``m_cwnd`` at ``16 MiB``, and tuned defaults (``tick_interval=100``,
+  ``utp_min_timeout=200``, ``utp_gain_factor=12000``,
+  ``utp_loss_multiplier=70``).
+
+Reliability & Disconnect Fixes
+------------------------------
+
+* **SACK length overflow fix:** Clamped SACK extension length to ``252`` bytes
+  (largest 4-byte-aligned value fitting the 1-byte extension length field),
+  preventing ``uint8_t`` wrap-around and stream corruption when reorder spans
+  exceed 2,040 packets on high-BDP paths.
+* **SACK & loss-handling fixes:** Fixed empty-SACK ``min_rtt`` corruption,
+  SACK ``acked_bytes`` accumulation, ``experienced_loss()`` sequence number
+  bug, ``m_cwnd_full`` stale flag clearing, and expanded per-SACK
+  fast-retransmit batches from 5 to 32 packets.
+* **Timeout & retry resilience:** Raised default ``utp_num_resends`` from 3 to
+  5, excluded fast-retransmits from consuming timeout retry budget, kept
+  ``connect_timeout()`` active while ``!m_confirmed`` (preventing >200 ms RTT
+  incoming connections from dropping on handshake), reset RTO only when
+  ``m_acked_seq_nr`` advances, added RACK-style head-of-line re-retransmit in
+  ``parse_sack()``, and updated ``m_ssthres`` on timeout ``cwnd`` reset.
+
