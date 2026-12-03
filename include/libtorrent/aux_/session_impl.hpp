@@ -176,6 +176,8 @@ namespace aux {
 			if (udp_sock) return udp_sock->sock.local_endpoint(ec);
 			return {local_endpoint.address(), local_endpoint.port()};
 		}
+		int get_mtu() const override { return interface_mtu; }
+
 
 		// returns true if this listen socket/interface can reach and be reached
 		// by the given address. This is useful to know whether it should be
@@ -200,6 +202,8 @@ namespace aux {
 		// different from local_endpoint.port() if we had to retry binding with a
 		// higher port
 		int original_port = 0;
+		int interface_mtu = TORRENT_ETHERNET_MTU;
+
 
 		// tcp_external_port and udp_external_port return the port which
 		// should be published to peers/trackers for this socket

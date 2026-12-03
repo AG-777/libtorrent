@@ -239,6 +239,57 @@ struct udp : boost::asio::ip::udp {
 
 #endif // TORRENT_HAS_DONT_FRAGMENT
 
+#if (defined _WIN32 && defined IPV6_DONTFRAG) \
+	|| (defined IPV6_MTU_DISCOVER && defined IPV6_PMTUDISC_PROBE && defined IPV6_PMTUDISC_DONT) \
+	|| defined IPV6_DONTFRAG
+#define TORRENT_HAS_DONT_FRAGMENT_V6
+
+#if defined _WIN32 && defined IPV6_DONTFRAG
+	struct dont_fragment_v6
+	{
+		explicit dont_fragment_v6(bool val) : m_value(val ? 1 : 0) {}
+		template<class Protocol>
+		int level(Protocol const&) const { return IPPROTO_IPV6; }
+		template<class Protocol>
+		int name(Protocol const&) const { return IPV6_DONTFRAG; }
+		template<class Protocol>
+		int const* data(Protocol const&) const { return &m_value; }
+		template<class Protocol>
+		size_t size(Protocol const&) const { return sizeof(m_value); }
+		int m_value;
+	};
+#elif defined IPV6_MTU_DISCOVER && defined IPV6_PMTUDISC_PROBE && defined IPV6_PMTUDISC_DONT
+	struct dont_fragment_v6
+	{
+		explicit dont_fragment_v6(bool val)
+			: m_value(val ? IPV6_PMTUDISC_PROBE : IPV6_PMTUDISC_DONT) {}
+		template<class Protocol>
+		int level(Protocol const&) const { return IPPROTO_IPV6; }
+		template<class Protocol>
+		int name(Protocol const&) const { return IPV6_MTU_DISCOVER; }
+		template<class Protocol>
+		int const* data(Protocol const&) const { return &m_value; }
+		template<class Protocol>
+		size_t size(Protocol const&) const { return sizeof(m_value); }
+		int m_value;
+	};
+#else
+	struct dont_fragment_v6
+	{
+		explicit dont_fragment_v6(bool val) : m_value(val ? 1 : 0) {}
+		template<class Protocol>
+		int level(Protocol const&) const { return IPPROTO_IPV6; }
+		template<class Protocol>
+		int name(Protocol const&) const { return IPV6_DONTFRAG; }
+		template<class Protocol>
+		int const* data(Protocol const&) const { return &m_value; }
+		template<class Protocol>
+		size_t size(Protocol const&) const { return sizeof(m_value); }
+		int m_value;
+	};
+#endif
+#endif // TORRENT_HAS_DONT_FRAGMENT_V6
+
 #if TORRENT_USE_NETLINK
 	struct no_enobufs
 	{

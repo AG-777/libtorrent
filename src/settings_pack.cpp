@@ -351,7 +351,7 @@ namespace {
 		SET(utp_min_timeout, 200, nullptr),
 		SET(utp_syn_resends, 2, nullptr),
 		SET(utp_fin_resends, 2, nullptr),
-		SET(utp_num_resends, 3, nullptr),
+		SET(utp_num_resends, 5, nullptr),
 		SET(utp_connect_timeout, 3000, nullptr),
 		DEPRECATED_SET(utp_delayed_ack, 0, nullptr),
 		SET(utp_loss_multiplier, 70, nullptr),

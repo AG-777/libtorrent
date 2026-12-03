@@ -133,34 +133,58 @@ private:
 	bool m_active = false;
 };
 
-#ifdef TORRENT_HAS_DONT_FRAGMENT
+#if defined TORRENT_HAS_DONT_FRAGMENT || defined TORRENT_HAS_DONT_FRAGMENT_V6
 struct set_dont_frag
 {
-	set_dont_frag(udp::socket& sock, bool const df)
+	set_dont_frag(udp::socket& sock, bool const df, bool const is_v4)
 		: m_socket(sock)
 		, m_df(df)
+		, m_is_v4(is_v4)
 	{
 		if (!m_df) return;
 		error_code ignore_errors;
-		m_socket.set_option(libtorrent::dont_fragment(true), ignore_errors);
-		TORRENT_ASSERT_VAL(!ignore_errors, ignore_errors.message());
+#ifdef TORRENT_HAS_DONT_FRAGMENT
+		if (m_is_v4)
+		{
+			m_socket.set_option(libtorrent::dont_fragment(true), ignore_errors);
+			TORRENT_ASSERT_VAL(!ignore_errors, ignore_errors.message());
+		}
+#endif
+#ifdef TORRENT_HAS_DONT_FRAGMENT_V6
+		if (!m_is_v4)
+		{
+			m_socket.set_option(libtorrent::dont_fragment_v6(true), ignore_errors);
+		}
+#endif
 	}
 
 	~set_dont_frag()
 	{
 		if (!m_df) return;
 		error_code ignore_errors;
-		m_socket.set_option(libtorrent::dont_fragment(false), ignore_errors);
-		TORRENT_ASSERT_VAL(!ignore_errors, ignore_errors.message());
+#ifdef TORRENT_HAS_DONT_FRAGMENT
+		if (m_is_v4)
+		{
+			m_socket.set_option(libtorrent::dont_fragment(false), ignore_errors);
+			TORRENT_ASSERT_VAL(!ignore_errors, ignore_errors.message());
+		}
+#endif
+#ifdef TORRENT_HAS_DONT_FRAGMENT_V6
+		if (!m_is_v4)
+		{
+			m_socket.set_option(libtorrent::dont_fragment_v6(false), ignore_errors);
+		}
+#endif
 	}
 
 private:
 	udp::socket& m_socket;
 	bool const m_df;
+	bool const m_is_v4;
 };
 #else
 struct set_dont_frag
-{ set_dont_frag(udp::socket&, int) {} };
+{ set_dont_frag(udp::socket&, bool, bool) {} };
 #endif
 
 udp_socket::udp_socket(io_context& ios, aux::listen_socket_handle ls)
@@ -345,8 +369,8 @@ void udp_socket::send(udp::endpoint const& ep, span<char const> p
 	}
 
 	// set the DF flag for the socket and clear it again in the destructor
-	set_dont_frag df(m_socket, (flags & dont_fragment)
-		&& aux::is_v4(ep));
+	set_dont_frag df(m_socket, bool(flags & dont_fragment)
+		, aux::is_v4(ep));
 
 	m_socket.send_to(boost::asio::buffer(p.data(), static_cast<std::size_t>(p.size())), ep, 0, ec);
 }
@@ -370,7 +394,7 @@ void udp_socket::wrap(udp::endpoint const& ep, span<char const> p
 	iovec[1] = boost::asio::const_buffer(p.data(), static_cast<std::size_t>(p.size()));
 
 	// set the DF flag for the socket and clear it again in the destructor
-	set_dont_frag df(m_socket, (flags & dont_fragment) && aux::is_v4(ep));
+	set_dont_frag df(m_socket, bool(flags & dont_fragment), aux::is_v4(ep));
 
 	m_socket.send_to(iovec, m_socks5_connection->target(), 0, ec);
 }
@@ -397,8 +421,8 @@ void udp_socket::wrap(char const* hostname, int const port, span<char const> p
 	iovec[1] = boost::asio::const_buffer(p.data(), static_cast<std::size_t>(p.size()));
 
 	// set the DF flag for the socket and clear it again in the destructor
-	set_dont_frag df(m_socket, (flags & dont_fragment)
-		&& aux::is_v4(m_socket.local_endpoint(ec)));
+	set_dont_frag df(m_socket, bool(flags & dont_fragment)
+		, aux::is_v4(m_socket.local_endpoint(ec)));
 
 	m_socket.send_to(iovec, m_socks5_connection->target(), 0, ec);
 }
@@ -498,6 +522,12 @@ void udp_socket::open(udp const& protocol, error_code& ec)
 		// enable Teredo on windows
 		m_socket.set_option(v6_protection_level(PROTECTION_LEVEL_UNRESTRICTED), err);
 #endif // TORRENT_WINDOWS
+#if defined TORRENT_HAS_DONT_FRAGMENT_V6
+		// Allow OS source fragmentation for non-probe packets on IPv6 so
+		// route PMTU updates do not spuriously fail in-flight retransmits
+		// with EMSGSIZE; MTU probes explicitly enable DF per-packet.
+		m_socket.set_option(libtorrent::dont_fragment_v6(false), err);
+#endif
 	}
 
 	// this is best-effort. ignore errors

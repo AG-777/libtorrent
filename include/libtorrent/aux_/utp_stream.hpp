@@ -624,7 +624,7 @@ struct utp_socket_impl
 	~utp_socket_impl();
 
 	void tick(time_point now);
-	void init_mtu(int mtu);
+	void init_mtu(int mtu, bool is_v6 = false);
 	bool incoming_packet(span<char const> buf
 		, udp::endpoint const& ep, time_point receive_time);
 	void writable();
@@ -668,6 +668,7 @@ struct utp_socket_impl
 	bool consume_incoming_data(
 		utp_header const* ph, std::uint8_t const* ptr, int payload_size, time_point now);
 	void update_mtu_limits();
+	bool split_tail_packet(packet* p);
 	void experienced_loss(std::uint32_t seq_nr, time_point now);
 
 	void send_deferred_ack();
@@ -899,7 +900,7 @@ private:
 	std::int32_t m_read_buffer_size = 0;
 
 	// max number of bytes to allocate for receive buffer
-	std::int32_t m_receive_buffer_capacity = 4 * 1024 * 1024;
+	std::int32_t m_receive_buffer_capacity = 8 * 1024 * 1024;
 
 	// this holds the 3 last delay measurements,
 	// these are the actual corrected delay measurements.
@@ -1001,6 +1002,8 @@ private:
 	std::uint8_t m_num_timeouts = 0;
 	// number of incoming ST_DATA packets received since our last outgoing ACK/packet
 	std::uint8_t m_unacked_packets = 0;
+	// number of failed MTU probes on this connection
+	std::uint8_t m_mtu_probes_failed = 0;
 
 	// this is the cursor into m_delay_sample_hist
 	std::uint8_t m_delay_sample_idx:2;

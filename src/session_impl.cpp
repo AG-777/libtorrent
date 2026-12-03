@@ -2043,6 +2043,7 @@ retry:
 				m_cached_interfaces = ifs;
 			}
 		}
+		std::vector<ip_route> routes;
 
 		if (use_proxy)
 		{
@@ -2059,7 +2060,7 @@ retry:
 		}
 		else
 		{
-			auto const routes = enum_routes(m_io_context, ec);
+			routes = enum_routes(m_io_context, ec);
 			if (ec && m_alerts.should_post<listen_failed_alert>())
 			{
 				m_alerts.emplace_alert<listen_failed_alert>(""
@@ -2169,6 +2170,24 @@ retry:
 			if (!ec && (s->sock || s->udp_sock))
 			{
 				m_listen_sockets.emplace_back(s);
+				int iface_mtu = 0;
+				for (auto const& r : routes)
+				{
+					if (r.mtu <= 0) continue;
+					if (!s->device.empty())
+					{
+						if (s->device == r.name)
+							iface_mtu = iface_mtu > 0 ? std::min(iface_mtu, r.mtu) : r.mtu;
+					}
+					else if (!s->local_endpoint.address().is_unspecified()
+						&& r.destination.is_v4() == s->local_endpoint.address().is_v4()
+						&& match_addr_mask(s->local_endpoint.address(), r.destination, r.netmask))
+					{
+						iface_mtu = iface_mtu > 0 ? std::min(iface_mtu, r.mtu) : r.mtu;
+					}
+				}
+				if (iface_mtu > 0)
+					s->interface_mtu = std::clamp(iface_mtu, TORRENT_INET_MIN_MTU, TORRENT_ETHERNET_MTU);
 
 #ifndef TORRENT_DISABLE_DHT
 				if (m_dht

@@ -21,6 +21,7 @@ see LICENSE file.
 #include "libtorrent/performance_counters.hpp"
 #include "libtorrent/aux_/time.hpp" // for aux::time_now()
 #include "libtorrent/span.hpp"
+#include <algorithm>
 
 // #define TORRENT_DEBUG_MTU 1135
 
@@ -66,12 +67,10 @@ namespace libtorrent::aux {
 		}
 	}
 
-	int utp_socket_manager::mtu_for_dest(address const& addr) const
+	int utp_socket_manager::mtu_for_dest(address const& addr, int const iface_mtu) const
 	{
-		int mtu = 0;
-		if (aux::is_teredo(addr)) mtu = TORRENT_TEREDO_MTU;
-		else mtu = TORRENT_ETHERNET_MTU;
-
+		int mtu = std::clamp(iface_mtu, TORRENT_INET_MIN_MTU, TORRENT_ETHERNET_MTU);
+		if (aux::is_teredo(addr)) mtu = std::min(mtu, TORRENT_TEREDO_MTU);
 		mtu -= TORRENT_UDP_HEADER;
 
 		if (m_sett.get_int(settings_pack::proxy_type) == settings_pack::socks5
@@ -193,9 +192,11 @@ namespace libtorrent::aux {
 				str = std::get_if<utp_stream>(&c);
 
 			TORRENT_ASSERT(str);
-			int const mtu = mtu_for_dest(ep.address());
-			str->get_impl()->init_mtu(mtu);
+			auto const iface = socket.lock();
+			int const iface_mtu = iface ? iface->get_mtu() : TORRENT_ETHERNET_MTU;
+			int const mtu = mtu_for_dest(ep.address(), iface_mtu);
 			str->get_impl()->m_sock = std::move(socket);
+			str->get_impl()->init_mtu(mtu, ep.address().is_v6());
 			bool const ret = str->get_impl()->incoming_packet(p, ep, receive_time);
 			if (!ret) return false;
 			m_last_socket = str->get_impl();
