@@ -306,7 +306,9 @@ bool utp_socket_impl::split_tail_packet(packet* const p)
 	h2->connection_id = m_send_id;
 	h2->seq_nr = m_seq_nr;
 	h2->ack_nr = m_ack_nr;
-	h2->wnd_size = 0;
+	h2->wnd_size = static_cast<std::uint32_t>(std::max(
+		m_receive_buffer_capacity - m_buffered_incoming_bytes
+		- m_receive_buffer_size, 0));
 	h2->timestamp_microseconds = 0;
 	h2->timestamp_difference_microseconds = m_reply_micro;
 
@@ -1418,7 +1420,9 @@ std::pair<std::uint32_t, int> utp_socket_impl::parse_sack(std::uint16_t const pa
 		if (resend_packet(p, true))
 		{
 			m_duplicate_acks = 0;
-			m_fast_resend_seq_nr = (pkt_seq + 1) & ACK_MASK;
+			std::uint16_t const next_seq = (pkt_seq + 1) & ACK_MASK;
+			if (compare_less_wrap(m_fast_resend_seq_nr, next_seq, ACK_MASK))
+				m_fast_resend_seq_nr = next_seq;
 		}
 		if (m_stalled) break;
 	}
@@ -1674,10 +1678,7 @@ bool utp_socket_impl::send_pkt(int const flags)
 
 	// under these conditions, the next packet we send should be an MTU probe.
 	// MTU probes get to use the mid-point packet size, whereas other packets
-	// use a conservative packet size of the largest known to work. The reason
-	// for the cwnd condition is to make sure the probe is surrounded by non-
-	// probes, to be able to distinguish a loss of the probe vs. just loss in
-	// general.
+	// use a conservative packet size of the largest known to work.
 	// Hold new non-forced payload packets while an MTU probe is in flight so
 	// the probe remains the tail packet in m_outbuf and can always be split
 	// cleanly on EMSGSIZE or timeout (essential on IPv6 where routers never
@@ -1998,24 +1999,42 @@ bool utp_socket_impl::send_pkt(int const flags)
 			, ec.message().c_str());
 #endif
 		if (p->mtu_probe && m_mtu_probes_failed < 255) ++m_mtu_probes_failed;
-		if (p->size > 1) m_mtu_ceiling = p->size - 1;
-		if (m_mtu_floor >= p->size)
-		{
-			constexpr std::uint16_t min_udp_mtu = TORRENT_INET_MIN_MTU - TORRENT_IPV4_HEADER - TORRENT_UDP_HEADER;
-			m_mtu_floor = std::max(min_udp_mtu, m_mtu_ceiling);
-		}
-		update_mtu_limits();
 		p->mtu_probe = false;
 		m_mtu_seq = 0;
-		ec.clear();
 
 		// Re-packetize before inserting into m_outbuf so we never send an
 		// oversized/fragmented packet (critical for IPv6 and VPN tunnels).
-		int const cur_payload = int(p->size) - int(p->header_size);
-		int const max_payload = int(m_mtu_floor) - int(p->header_size);
-		if (cur_payload > max_payload && max_payload > 0)
+		// Let update_mtu_limits() halve m_mtu_floor when p->size <= m_mtu_floor,
+		// and retry until the packet fits or reaches min_udp_mtu.
+		int const orig_size = int(p->size);
+		while (ec == error::message_size)
 		{
-			int const tail_len = cur_payload - max_payload;
+			if (p->size > 1) m_mtu_ceiling = p->size - 1;
+			update_mtu_limits();
+
+			int const cur_payload = int(p->size) - int(p->header_size);
+			int const max_payload = int(m_mtu_floor) - int(p->header_size);
+			if (max_payload <= 0 || cur_payload <= max_payload)
+			{
+				ec.clear();
+				m_sm.send_packet(m_sock, udp::endpoint(m_remote_address, m_port)
+					, reinterpret_cast<char const*>(h), p->size, ec, {});
+				break;
+			}
+
+			p->size = std::uint16_t(p->header_size + max_payload);
+			ec.clear();
+#if TORRENT_UTP_LOG
+			UTP_LOGV("%8p: re-sending resized packet (%d bytes)\n"
+				, static_cast<void*>(this), int(p->size));
+#endif
+			m_sm.send_packet(m_sock, udp::endpoint(m_remote_address, m_port)
+				, reinterpret_cast<char const*>(h), p->size, ec, {});
+		}
+
+		int const tail_len = orig_size - int(p->size);
+		if (tail_len > 0 && (!ec || ec == error::would_block || ec == error::try_again))
+		{
 			split_tail = acquire_packet(std::max<int>(int(m_mtu_floor), int(sizeof(utp_header)) + tail_len + 1));
 			split_tail->header_size = sizeof(utp_header);
 			split_tail->size = std::uint16_t(sizeof(utp_header) + tail_len);
@@ -2030,16 +2049,9 @@ bool utp_socket_impl::send_pkt(int const flags)
 			th->extension = utp_no_extension;
 			th->connection_id = m_send_id;
 			std::memcpy(split_tail->buf + sizeof(utp_header)
-				, p->buf + p->header_size + max_payload
+				, p->buf + p->size
 				, std::size_t(tail_len));
-			p->size = std::uint16_t(p->header_size + max_payload);
 		}
-
-#if TORRENT_UTP_LOG
-		UTP_LOGV("%8p: re-sending resized packet (%d bytes)\n", static_cast<void*>(this), int(p->size));
-#endif
-		m_sm.send_packet(m_sock, udp::endpoint(m_remote_address, m_port)
-			, reinterpret_cast<char const*>(h), p->size, ec, {});
 	}
 
 	if (ec == error::would_block || ec == error::try_again)
@@ -2259,6 +2271,9 @@ bool utp_socket_impl::resend_packet(packet* p, bool fast_resend)
 		}
 	}
 
+	h->wnd_size = static_cast<std::uint32_t>(std::max(
+		m_receive_buffer_capacity - m_buffered_incoming_bytes
+		- m_receive_buffer_size, 0));
 	h->ack_nr = m_ack_nr;
 
 	error_code ec;
@@ -2268,11 +2283,6 @@ bool utp_socket_impl::resend_packet(packet* p, bool fast_resend)
 	if (ec == error::message_size)
 	{
 		if (p->size > 1) m_mtu_ceiling = p->size - 1;
-		if (m_mtu_floor >= p->size)
-		{
-			constexpr std::uint16_t min_udp_mtu = TORRENT_INET_MIN_MTU - TORRENT_IPV4_HEADER - TORRENT_UDP_HEADER;
-			m_mtu_floor = std::max(min_udp_mtu, m_mtu_ceiling);
-		}
 		update_mtu_limits();
 		if (split_tail_packet(p))
 		{
@@ -2313,13 +2323,7 @@ bool utp_socket_impl::resend_packet(packet* p, bool fast_resend)
 			if (entry != m_needs_resend.end()) m_needs_resend.erase(entry);
 		}
 
-		if (ec == error::message_size)
-		{
-			// Non-tail packet hit EMSGSIZE; do not kill the connection immediately,
-			// leave it for retry/timeout recovery.
-			return false;
-		}
-		else if (ec)
+		if (ec)
 		{
 			m_error = ec;
 			set_state(state_t::error_wait);
@@ -3719,14 +3723,25 @@ void utp_socket_impl::tick(time_point const now)
 		packet* split_probe = nullptr;
 		if (((m_seq_nr - 1) & ACK_MASK) == m_mtu_seq && m_mtu_seq != 0)
 		{
-			if (m_mtu_probes_failed < 255) ++m_mtu_probes_failed;
 			split_probe = m_outbuf.at(m_mtu_seq);
-			m_mtu_ceiling = (split_probe && split_probe->size > 1)
-				? split_probe->size - 1
-				: m_mtu - 1;
-			update_mtu_limits();
-			if (((m_acked_seq_nr + 1) & ACK_MASK) == ((m_seq_nr - 1) & ACK_MASK))
+			if (((m_acked_seq_nr + 1) & ACK_MASK) == m_mtu_seq)
+			{
+				// we timed out, and the only outstanding packet we had was
+				// the probe. Assume it was dropped because it was too big.
+				if (m_mtu_probes_failed < 255) ++m_mtu_probes_failed;
+				m_mtu_ceiling = (split_probe && split_probe->size > 1)
+					? split_probe->size - 1
+					: m_mtu - 1;
+				update_mtu_limits();
 				ignore_loss = true;
+			}
+			else if (split_probe)
+			{
+				// An earlier packet caused the timeout; don't penalize the
+				// MTU ceiling, but clear the probe flag and split it below
+				// so it cannot become an unsplittable non-tail packet.
+				split_probe->mtu_probe = false;
+			}
 		}
 		// the close_reason here is a bit of a hack. When it's set, it indicates
 		// that the upper layer intends to close the socket. However, it has been
@@ -3868,7 +3883,7 @@ void utp_socket_impl::tick(time_point const now)
 			// the packet timed out, resend it
 			resend_packet(p);
 			if (state() == state_t::error_wait || state() == state_t::deleting) return;
-			if (split_probe)
+			if (ignore_loss && split_probe)
 			{
 				while (send_pkt());
 				if (state() == state_t::error_wait || state() == state_t::deleting) return;

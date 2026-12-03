@@ -2153,6 +2153,44 @@ retry:
 		// new and should post alerts
 		int const existing_sockets = int(m_listen_sockets.size());
 
+
+		auto compute_iface_mtu = [&](listen_socket_t const& sock) {
+			int iface_mtu = 0;
+			if (!sock.device.empty())
+			{
+				for (auto const& r : routes)
+				{
+					if (r.mtu <= 0) continue;
+					if (sock.device == r.name)
+						iface_mtu = iface_mtu > 0 ? std::min(iface_mtu, r.mtu) : r.mtu;
+				}
+			}
+			else if (!sock.local_endpoint.address().is_unspecified())
+			{
+				for (auto const& r : routes)
+				{
+					if (r.mtu <= 0) continue;
+					// Skip default routes so a VPN's default route cannot lower
+					// the MTU of an unrelated LAN socket when device is empty.
+					if (r.destination.is_unspecified() && r.netmask.is_unspecified())
+						continue;
+					if (r.destination.is_v4() == sock.local_endpoint.address().is_v4()
+						&& match_addr_mask(sock.local_endpoint.address(), r.destination, r.netmask))
+					{
+						iface_mtu = iface_mtu > 0 ? std::min(iface_mtu, r.mtu) : r.mtu;
+					}
+				}
+			}
+			return iface_mtu > 0
+				? std::clamp(iface_mtu, TORRENT_INET_MIN_MTU, TORRENT_ETHERNET_MTU)
+				: TORRENT_ETHERNET_MTU;
+		};
+
+		if (!routes.empty())
+		{
+			for (int i = 0; i < existing_sockets; ++i)
+				m_listen_sockets[std::size_t(i)]->interface_mtu = compute_iface_mtu(*m_listen_sockets[std::size_t(i)]);
+		}
 		m_stats_counters.set_value(counters::has_incoming_connections
 			, std::any_of(m_listen_sockets.begin(), m_listen_sockets.end()
 				, [](std::shared_ptr<listen_socket_t> const& l)
@@ -2170,24 +2208,8 @@ retry:
 			if (!ec && (s->sock || s->udp_sock))
 			{
 				m_listen_sockets.emplace_back(s);
-				int iface_mtu = 0;
-				for (auto const& r : routes)
-				{
-					if (r.mtu <= 0) continue;
-					if (!s->device.empty())
-					{
-						if (s->device == r.name)
-							iface_mtu = iface_mtu > 0 ? std::min(iface_mtu, r.mtu) : r.mtu;
-					}
-					else if (!s->local_endpoint.address().is_unspecified()
-						&& r.destination.is_v4() == s->local_endpoint.address().is_v4()
-						&& match_addr_mask(s->local_endpoint.address(), r.destination, r.netmask))
-					{
-						iface_mtu = iface_mtu > 0 ? std::min(iface_mtu, r.mtu) : r.mtu;
-					}
-				}
-				if (iface_mtu > 0)
-					s->interface_mtu = std::clamp(iface_mtu, TORRENT_INET_MIN_MTU, TORRENT_ETHERNET_MTU);
+				if (!routes.empty())
+					s->interface_mtu = compute_iface_mtu(*s);
 
 #ifndef TORRENT_DISABLE_DHT
 				if (m_dht
