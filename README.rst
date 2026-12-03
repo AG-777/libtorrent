@@ -93,12 +93,25 @@ IPv6 & Path-MTU Discovery
   MTU into ``utp_socket_manager::mtu_for_dest()`` (so VPN tunnels such as
   1280-MTU WireGuard/AmneziaWG start directly at 1252 B IPv4 / 1232 B IPv6) and
   uses RFC 8200 minimum IPv6 payload (1232 B) / 1200 B IPv4 as the initial
-  floor.
+  floor. Listen sockets not bound to a device skip default routes in the
+  lookup, so a VPN's default route cannot lower the MTU of an unrelated LAN
+  socket, and retained listen sockets have their MTU re-evaluated on every
+  ``reopen_network_sockets()`` (including OS IP-change notifications) instead
+  of keeping the value from when they were opened.
 * **Safe tail-isolated MTU probes & packet splitting:** Holds new payload
   behind an in-flight MTU probe (up to 3 failed probes, ``>= 32 B`` gap) and
   splits oversized packets cleanly on ``EMSGSIZE`` or probe timeout instead of
   relying on fragmentation or dropping the connection; ``update_mtu_limits()``
   no longer raises ``m_mtu_ceiling`` back to a failing size.
+* **Accurate MTU penalties & EMSGSIZE recovery:** A timeout lowers
+  ``m_mtu_ceiling`` only when the MTU probe is the oldest unacked packet; when
+  an earlier packet caused the timeout, the probe is demoted to a regular
+  packet and split without penalizing the ceiling. On a non-probe
+  ``EMSGSIZE``, ``update_mtu_limits()`` moves ``m_mtu_floor`` to the midpoint
+  between the 548 B minimum and the failed size (instead of 1 byte below it)
+  and ``send_pkt()`` retries until the resized packet fits. A retransmitted
+  non-tail packet that cannot be split and still hits ``EMSGSIZE`` fails the
+  connection with that error.
 
 Congestion Control, Pacing & Clocking
 -------------------------------------
@@ -135,5 +148,10 @@ Reliability & Disconnect Fixes
   ``connect_timeout()`` active while ``!m_confirmed`` (preventing >200 ms RTT
   incoming connections from dropping on handshake), reset RTO only when
   ``m_acked_seq_nr`` advances, added RACK-style head-of-line re-retransmit in
-  ``parse_sack()``, and updated ``m_ssthres`` on timeout ``cwnd`` reset.
+  ``parse_sack()`` (without rewinding ``m_fast_resend_seq_nr``, so packets
+  already fast-retransmitted are not resent again), and updated ``m_ssthres``
+  on timeout ``cwnd`` reset.
+* **No zero-window retransmits:** Retransmitted and split packets refresh
+  ``wnd_size`` with the current receive window instead of reusing a stale
+  value or advertising ``0``.
 
