@@ -1895,7 +1895,7 @@ retry:
 		ret->device = lep.device;
 
 		error_code err;
-		set_socket_buffer_size(ret->udp_sock->sock, m_settings, err);
+		set_udp_socket_buffer_size(ret->udp_sock->sock, m_settings, err);
 		if (err)
 		{
 			if (m_alerts.should_post<udp_error_alert>())
@@ -2672,11 +2672,14 @@ retry:
 #endif
 			m_utp_socket_manager;
 
+		constexpr int max_packets_per_turn = 64;
+		int total_packets = 0;
 		for (;;)
 		{
 			aux::array<udp_socket::packet, 50> p;
 			error_code err;
 			int const num_packets = s->sock.read(p, err);
+			total_packets += num_packets;
 
 			for (udp_socket::packet& packet : span<udp_socket::packet>(p).first(num_packets))
 			{
@@ -2780,6 +2783,14 @@ retry:
 				}
 				// non-fatal UDP errors get here, we should re-issue the read.
 				continue;
+			}
+
+			if (total_packets >= max_packets_per_turn)
+			{
+				// Yield back to io_context after a bounded batch so
+				// socket_drained() can flush deferred ACKs and peer_connection
+				// handlers can drain m_receive_buffer / refill m_write_buffer.
+				break;
 			}
 		}
 
@@ -6811,7 +6822,7 @@ retry:
 		for (auto const& l : m_listen_sockets)
 		{
 			error_code ec;
-			set_socket_buffer_size(l->udp_sock->sock, m_settings, ec);
+			set_udp_socket_buffer_size(l->udp_sock->sock, m_settings, ec);
 #ifndef TORRENT_DISABLE_LOGGING
 			if (ec && should_log())
 			{

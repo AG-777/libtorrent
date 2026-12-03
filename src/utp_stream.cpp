@@ -25,6 +25,7 @@ see LICENSE file.
 #include "libtorrent/io_context.hpp"
 #include <cstdint>
 #include <limits>
+#include <algorithm>
 
 #if TORRENT_USE_INVARIANT_CHECKS
 #include <numeric> // for accumulate
@@ -154,6 +155,8 @@ utp_socket_impl::utp_socket_impl(std::uint16_t const recv_id
 	, m_subscribe_drained(false)
 	, m_stalled(false)
 	, m_confirmed(false)
+	, m_has_reply_micro(false)
+	, m_paced(false)
 {
 	TORRENT_ASSERT((m_recv_id == ((m_send_id + 1) & 0xffff))
 		|| (m_send_id == ((m_recv_id + 1) & 0xffff)));
@@ -264,7 +267,7 @@ void utp_socket_impl::update_mtu_limits()
 		UTP_LOGV("%8p: reducing MTU floor\n", static_cast<void*>(this));
 	}
 
-	m_mtu = (m_mtu_floor + m_mtu_ceiling) / 2;
+	m_mtu = (m_mtu_floor + m_mtu_ceiling + 1) / 2;
 
 	if ((m_cwnd >> 16) < m_mtu) m_cwnd = std::int64_t(m_mtu) * (1 << 16);
 
@@ -389,6 +392,24 @@ int utp_stream::read_buffer_size() const
 {
 	TORRENT_ASSERT(m_impl);
 	return m_impl->receive_buffer_size();
+}
+
+int utp_stream::receive_buffer_capacity() const
+{
+	return m_impl ? m_impl->receive_buffer_capacity() : 0;
+}
+
+void utp_stream::set_receive_buffer_size(int const size)
+{
+	if (!m_impl) return;
+	m_impl->set_receive_buffer_size(size);
+}
+
+void utp_socket_impl::set_receive_buffer_size(int const size)
+{
+	if (size <= 0) return;
+	// Keep within safe bounds for 16-bit uTP sequence number half-space
+	m_receive_buffer_capacity = std::clamp(size, 64 * 1024, 16 * 1024 * 1024);
 }
 
 void utp_stream::on_close_reason(utp_stream* s, close_reason_t reason)
@@ -785,6 +806,11 @@ utp_socket_impl::~utp_socket_impl()
 		m_deferred_ack = false;
 		m_sm.cancel_deferred_ack(this);
 	}
+	if (m_paced)
+	{
+		m_paced = false;
+		m_sm.cancel_paced(this);
+	}
 
 	TORRENT_ASSERT(!m_attached);
 
@@ -1177,7 +1203,7 @@ std::pair<std::uint32_t, int> utp_socket_impl::parse_sack(std::uint16_t const pa
 {
 	INVARIANT_CHECK;
 
-	if (size == 0) return { 0u, 0 };
+	if (size == 0) return { std::numeric_limits<std::uint32_t>::max(), 0 };
 
 	// this is the sequence number the current bit represents
 	std::uint16_t ack_nr = (packet_ack + 2) & ACK_MASK;
@@ -1200,7 +1226,7 @@ std::pair<std::uint32_t, int> utp_socket_impl::parse_sack(std::uint16_t const pa
 		, static_cast<void*>(this), ack_nr, bitmask.c_str(), m_seq_nr, m_fast_resend_seq_nr);
 #endif
 
-	aux::array<std::uint16_t, 5> resend;
+	aux::array<std::uint16_t, 32> resend;
 	int num_to_resend = 0;
 
 	int acked_bytes = 0;
@@ -1413,6 +1439,84 @@ void utp_socket_impl::defer_ack()
 	m_sm.defer_ack(this);
 }
 
+bool utp_socket_impl::check_pacing(int const payload_size)
+{
+	// Bypass pacing on loopback / LAN (< 2ms RTT), before RTT is known,
+	// or while cwnd fits within one minimum burst.
+	int const rtt_ms = m_rtt.mean();
+	std::int64_t const cwnd_bytes = m_cwnd >> 16;
+	std::int64_t const min_burst = std::int64_t(m_mtu_floor) * 16;
+	if (m_rtt.num_samples() < 2 || rtt_ms < 2 || cwnd_bytes <= min_burst)
+		return true;
+
+	time_point const now = clock_type::now();
+	std::int64_t const elapsed_us = std::max<std::int64_t>(
+		0, total_microseconds(now - m_last_pace_time));
+
+	// Pacing rate: 2.0x cwnd/RTT in slow start, 1.25x cwnd/RTT in congestion avoidance
+	std::int64_t const rate_bps = m_slow_start
+		? (cwnd_bytes * 2000) / rtt_ms
+		: (cwnd_bytes * 1250) / rtt_ms;
+
+	std::int64_t const refill = (elapsed_us * rate_bps) / 1000000;
+	std::int64_t const idle_cap = std::clamp<std::int64_t>(
+		cwnd_bytes / 8, min_burst, 64 * 1024);
+	std::int64_t const wake_cap = std::max(idle_cap, cwnd_bytes / 2);
+	std::int64_t const cap = m_paced ? wake_cap : idle_cap;
+
+	if (refill > 0)
+	{
+		m_pacing_tokens = std::min(m_pacing_tokens + refill, cap);
+		m_last_pace_time = now;
+	}
+
+	if (m_pacing_tokens >= payload_size)
+		return true;
+
+	if (!m_paced)
+	{
+		m_paced = true;
+		m_sm.subscribe_paced(this);
+	}
+	return false;
+}
+
+void utp_socket_impl::pace_resume(time_point const now)
+{
+	TORRENT_ASSERT(m_paced);
+	if (should_delete())
+	{
+		m_paced = false;
+		return;
+	}
+
+	int const rtt_ms = m_rtt.mean();
+	std::int64_t const cwnd_bytes = m_cwnd >> 16;
+	if (m_rtt.num_samples() >= 2 && rtt_ms >= 2 && cwnd_bytes > 0)
+	{
+		std::int64_t const elapsed_us = std::max<std::int64_t>(
+			0, total_microseconds(now - m_last_pace_time));
+		std::int64_t const rate_bps = m_slow_start
+			? (cwnd_bytes * 2000) / rtt_ms
+			: (cwnd_bytes * 1250) / rtt_ms;
+		std::int64_t const min_burst = std::int64_t(m_mtu_floor) * 16;
+		std::int64_t const wake_cap = std::max(min_burst, cwnd_bytes / 2);
+		std::int64_t const refill = (elapsed_us * rate_bps) / 1000000;
+		if (refill > 0)
+		{
+			m_pacing_tokens = std::min(m_pacing_tokens + refill, wake_cap);
+			m_last_pace_time = now;
+		}
+	}
+	m_paced = false;
+
+	if (state() == state_t::error_wait || state() == state_t::deleting) return;
+	if (m_stalled) return;
+
+	while (send_pkt());
+	maybe_trigger_send_callback({});
+}
+
 void utp_socket_impl::remove_sack_header(packet* p)
 {
 	INVARIANT_CHECK;
@@ -1502,6 +1606,7 @@ bool utp_socket_impl::send_pkt(int const flags)
 	// general.
 	bool const mtu_probe = (m_mtu_seq == 0
 		&& m_seq_nr != 0
+		&& m_mtu_floor < m_mtu_ceiling
 		&& (m_cwnd >> 16) > m_mtu_floor * 3);
 	// for non MTU-probes, use the conservative packet size
 	int const effective_mtu = mtu_probe ? m_mtu : m_mtu_floor;
@@ -1570,6 +1675,10 @@ bool utp_socket_impl::send_pkt(int const flags)
 			return false;
 		}
 	}
+	else if (payload_size > 0)
+	{
+		m_cwnd_full = false;
+	}
 
 	// if we don't have any data to send, or can't send any data
 	// and we don't have any data to force, don't send a packet
@@ -1584,6 +1693,11 @@ bool utp_socket_impl::send_pkt(int const flags)
 			, header_size, m_error.message().c_str(), m_write_buffer_size, int(m_cwnd >> 16)
 			, m_adv_wnd, m_bytes_in_flight, m_mtu);
 #endif
+		return false;
+	}
+
+	if (!force && payload_size > 0 && !check_pacing(payload_size))
+	{
 		return false;
 	}
 
@@ -1739,7 +1853,7 @@ bool utp_socket_impl::send_pkt(int const flags)
 
 	// for ST_DATA packets, payload size is 0. Such packets do not have unique
 	// sequence numbers and should never be used as mtu probes
-	if ((mtu_probe || p->mtu_probe) && p->size >= m_mtu_floor)
+	if ((mtu_probe || p->mtu_probe) && p->size > p->header_size && p->size > m_mtu_floor)
 	{
 		p->mtu_probe = true;
 		m_mtu_seq = m_seq_nr;
@@ -1834,6 +1948,8 @@ bool utp_socket_impl::send_pkt(int const flags)
 		++m_out_packets;
 		m_sm.inc_stats_counter(counters::utp_packets_out);
 		++p->num_transmissions;
+		m_unacked_packets = 0;
+		m_has_reply_micro = false;
 		// Only reset the timeout for the initial packet
 		if (m_bytes_in_flight == 0)
 		{
@@ -1884,7 +2000,11 @@ bool utp_socket_impl::send_pkt(int const flags)
 		TORRENT_ASSERT(state() != state_t::fin_sent);
 		m_seq_nr = (m_seq_nr + 1) & ACK_MASK;
 		TORRENT_ASSERT(payload_size >= 0);
-		if (!m_stalled) m_bytes_in_flight += new_in_flight;
+		if (!m_stalled)
+		{
+			m_bytes_in_flight += new_in_flight;
+			m_pacing_tokens = std::max<std::int64_t>(0, m_pacing_tokens - new_in_flight);
+		}
 	}
 	else if (flags & pkt_fin)
 	{
@@ -2061,6 +2181,8 @@ bool utp_socket_impl::resend_packet(packet* p, bool fast_resend)
 			m_sm.inc_stats_counter(counters::utp_packets_out);
 			++m_out_packets;
 			++p->num_transmissions;
+			m_unacked_packets = 0;
+			m_has_reply_micro = false;
 		}
 	}
 
@@ -2476,10 +2598,11 @@ void utp_socket_impl::init_mtu(int const mtu)
 	// set the ceiling to what we found out from the interface
 	m_mtu_ceiling = std::uint16_t(mtu);
 
-	// start in the middle of the PMTU search space
-	m_mtu = (m_mtu_ceiling + m_mtu_floor) / 2;
-	if (m_mtu > m_mtu_ceiling) m_mtu = m_mtu_ceiling;
+	// Probe the interface ceiling first so standard 1500-byte Ethernet paths
+	// converge in 1 RTT; if that probe fails, update_mtu_limits() binary-searches
+	// between m_mtu_floor and m_mtu_ceiling.
 	if (m_mtu_floor > mtu) m_mtu_floor = std::uint16_t(mtu);
+	m_mtu = m_mtu_ceiling;
 
 	// if the window size is smaller than one packet size
 	// set it to one
@@ -2558,11 +2681,18 @@ bool utp_socket_impl::incoming_packet(span<char const> b
 	std::uint32_t their_delay = 0;
 	if (ph->timestamp_microseconds != 0)
 	{
-		auto timestamp = static_cast<std::uint32_t>(total_microseconds(
+		auto const timestamp = static_cast<std::uint32_t>(total_microseconds(
 			receive_time.time_since_epoch()) & 0xffffffff);
-		m_reply_micro = timestamp - ph->timestamp_microseconds;
+		std::uint32_t const reply_micro = timestamp - ph->timestamp_microseconds;
+		// Report the minimum delay across coalesced incoming packets rather
+		// than the last (most-queued) packet of a burst.
+		if (!m_has_reply_micro || compare_less_wrap(reply_micro, m_reply_micro, 0xffffffff))
+		{
+			m_reply_micro = reply_micro;
+			m_has_reply_micro = true;
+		}
 		std::uint32_t const prev_base = m_their_delay_hist.initialized() ? m_their_delay_hist.base() : 0;
-		their_delay = m_their_delay_hist.add_sample(m_reply_micro, step);
+		their_delay = m_their_delay_hist.add_sample(reply_micro, step);
 		int const base_change = int(m_their_delay_hist.base() - prev_base);
 		UTP_LOGV("%8p: their_delay::add_sample:%u prev_base:%u new_base:%u\n"
 			, static_cast<void*>(this), m_reply_micro, prev_base, m_their_delay_hist.base());
@@ -2684,6 +2814,7 @@ bool utp_socket_impl::incoming_packet(span<char const> b
 
 	TORRENT_ASSERT(m_bytes_in_flight >= 0);
 	int prev_bytes_in_flight = m_bytes_in_flight;
+	std::uint16_t const prev_acked_seq_nr = m_acked_seq_nr;
 
 	m_adv_wnd = ph->wnd_size;
 
@@ -2763,8 +2894,8 @@ bool utp_socket_impl::incoming_packet(span<char const> b
 		{
 			case utp_sack: // selective ACKs
 			{
-				std::uint32_t rtt;
-				std::tie(rtt, acked_bytes) = parse_sack(ph->ack_nr, ptr, len, receive_time);
+				auto const [rtt, sack_acked_bytes] = parse_sack(ph->ack_nr, ptr, len, receive_time);
+				acked_bytes += sack_acked_bytes;
 				min_rtt = std::min(min_rtt, rtt);
 				break;
 			}
@@ -2776,12 +2907,24 @@ bool utp_socket_impl::incoming_packet(span<char const> b
 		extension = next_extension;
 	}
 
-	// this is a valid incoming packet, update the timeout timer
-	// do this after processing sacks/acks as that can effect packet_timeout()
-	m_num_timeouts = 0;
-	m_timeout = receive_time + milliseconds(packet_timeout());
-	UTP_LOGV("%8p: updating timeout to: now + %d\n"
-		, static_cast<void*>(this), packet_timeout());
+	// Only advance the retransmit timeout when we have no unacked packets
+	// or this packet actually acknowledged new outgoing data/control packets.
+	// Unconditionally resetting m_timeout on every incoming ST_DATA or
+	// duplicate ST_STATE prevents lost outgoing packets (e.g. BitTorrent
+	// REQUESTs or second-lost retransmits) from timing out while the peer
+	// continues streaming data.
+	if (m_outbuf.empty() || m_acked_seq_nr != prev_acked_seq_nr || acked_bytes > 0)
+	{
+		m_num_timeouts = 0;
+		m_timeout = receive_time + milliseconds(packet_timeout());
+		UTP_LOGV("%8p: updating timeout to: now + %d\n"
+			, static_cast<void*>(this), packet_timeout());
+	}
+
+	if (std::min(int(m_cwnd >> 16), int(m_adv_wnd)) - m_bytes_in_flight >= m_mtu_floor)
+	{
+		m_cwnd_full = false;
+	}
 
 	if (m_duplicate_acks >= dup_ack_limit
 		&& ((m_acked_seq_nr + 1) & ACK_MASK) == m_fast_resend_seq_nr)
@@ -2791,8 +2934,9 @@ bool utp_socket_impl::incoming_packet(span<char const> b
 		UTP_LOGV("%8p: Packet %d lost. (%d duplicate acks, trigger fast-resend)\n"
 			, static_cast<void*>(this), m_fast_resend_seq_nr, m_duplicate_acks);
 
+		std::uint16_t const lost_seq_nr = m_fast_resend_seq_nr;
 		// resend the lost packet
-		packet* p = m_outbuf.at(m_fast_resend_seq_nr);
+		packet* p = m_outbuf.at(lost_seq_nr);
 		TORRENT_ASSERT(p);
 
 		// don't fast-resend this again
@@ -2802,7 +2946,7 @@ bool utp_socket_impl::incoming_packet(span<char const> b
 		{
 			// don't consider a lost probe as proper loss, it doesn't necessarily
 			// signal congestion
-			if (!p->mtu_probe) experienced_loss(m_fast_resend_seq_nr, receive_time);
+			if (!p->mtu_probe) experienced_loss(lost_seq_nr, receive_time);
 			resend_packet(p, true);
 		}
 	}
@@ -2973,7 +3117,12 @@ bool utp_socket_impl::incoming_packet(span<char const> b
 
 			m_recv_delay = std::int32_t(std::min(their_delay, min_rtt));
 
+			std::uint16_t const prev_ack_nr = m_ack_nr;
+			int const prev_inbuf_size = m_inbuf.size();
 			consume_incoming_data(ph, ptr, payload_size, receive_time);
+			bool const out_of_order_or_gap_fill = (ph->get_type() == ST_DATA)
+				&& (m_inbuf.size() > 0 || prev_inbuf_size > 0
+					|| m_ack_nr != ((prev_ack_nr + 1) & ACK_MASK));
 
 			// the parameter to send_pkt tells it if we're acking data
 			// If we are, we'll send an ACK regardless of if we have any
@@ -2996,15 +3145,28 @@ bool utp_socket_impl::incoming_packet(span<char const> b
 
 			if (has_ack && prev_out_packets == m_out_packets)
 			{
-				// we need to ack some data we received, and we didn't
-				// end up sending any payload packets in the loop
-				// above (because m_out_packets would have been incremented
-				// in that case). This means we need to send an ack.
-				// don't do it right away, because we may still receive
-				// more packets. defer the ack to send as few acks as possible
-				defer_ack();
-			}
+				if (ph->get_type() == ST_DATA)
+					++m_unacked_packets;
 
+				// Send an ACK at least every 4 data packets to keep the remote
+				// sender smoothly clocked (avoiding large unpaced bursts), and
+				// immediately on out-of-order or gap-filling packets so SACK
+				// fast-retransmit triggers without waiting for batch drain.
+				constexpr std::uint8_t ack_every_n_packets = 4;
+				if (out_of_order_or_gap_fill || m_unacked_packets >= ack_every_n_packets)
+				{
+					if (m_deferred_ack)
+					{
+						m_deferred_ack = false;
+						m_sm.cancel_deferred_ack(this);
+					}
+					send_pkt(pkt_ack);
+				}
+				else
+				{
+					defer_ack();
+				}
+			}
 			// we may want to call the user callback function at the end
 			// of this round. Subscribe to that event
 			subscribe_drained();
@@ -3232,7 +3394,11 @@ void utp_socket_impl::do_ledbat(const int acked_bytes, const int delay
 
 	// all of these are fixed points with 16 bits fraction portion
 	const std::int64_t window_factor = (std::int64_t(acked_bytes) * (1 << 16)) / in_flight;
-	const std::int64_t delay_factor = (std::int64_t(target_delay - delay) * (1 << 16)) / target_delay;
+	// clamp negative delay_factor at -1.0 so a single transient delay spike
+	// cannot collapse cwnd in one RTT
+	const std::int64_t delay_factor = std::max<std::int64_t>(
+		-(std::int64_t(1) << 16)
+		, (std::int64_t(target_delay - delay) * (1 << 16)) / target_delay);
 	std::int64_t scaled_gain;
 
 	if (delay >= target_delay)
@@ -3252,8 +3418,16 @@ void utp_socket_impl::do_ledbat(const int acked_bytes, const int delay
 		m_sm.inc_stats_counter(counters::utp_samples_below_target);
 	}
 
+	// Scale linear gain with cwnd on high-BDP paths so post-loss recovery
+	// completes in ~O(10) RTTs instead of hundreds of RTTs, while respecting
+	// gain_factor == 0 if explicitly configured.
+	std::int64_t const base_gain = m_sm.gain_factor();
+	std::int64_t const effective_gain = base_gain > 0
+		? std::min<std::int64_t>(std::max(base_gain, (m_cwnd >> 16) / 16), 1024 * 1024)
+		: 0;
+
 	std::int64_t const linear_gain = ((window_factor * delay_factor) >> 16)
-		* std::int64_t(m_sm.gain_factor());
+		* effective_gain;
 
 	// if the user is not saturating the link (i.e. not filling the
 	// congestion window), don't adjust it at all.
@@ -3311,11 +3485,11 @@ void utp_socket_impl::do_ledbat(const int acked_bytes, const int delay
 
 	TORRENT_ASSERT((m_cwnd >> 16) >= m_mtu);
 
-	int const window_size_left = std::min(int(m_cwnd >> 16), int(m_adv_wnd)) - in_flight + acked_bytes;
-	if (window_size_left >= m_mtu)
+	int const window_size_left = std::min(int(m_cwnd >> 16), int(m_adv_wnd)) - m_bytes_in_flight;
+	if (window_size_left >= m_mtu_floor)
 	{
 		UTP_LOGV("%8p: mtu:%d in_flight:%d adv_wnd:%d cwnd:%d acked_bytes:%d cwnd_full -> 0\n"
-			, static_cast<void*>(this), m_mtu, in_flight, int(m_adv_wnd), int(m_cwnd >> 16), acked_bytes);
+			, static_cast<void*>(this), m_mtu, m_bytes_in_flight, int(m_adv_wnd), int(m_cwnd >> 16), acked_bytes);
 		m_cwnd_full = false;
 	}
 /*
@@ -3487,6 +3661,7 @@ void utp_socket_impl::tick(time_point const now)
 		}
 
 		TORRENT_ASSERT(m_bytes_in_flight == 0);
+		m_cwnd_full = false;
 
 		// if we have a packet that needs re-sending, resend it
 		packet* p = m_outbuf.at((m_acked_seq_nr + 1) & ACK_MASK);

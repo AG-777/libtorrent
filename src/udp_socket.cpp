@@ -166,7 +166,7 @@ struct set_dont_frag
 udp_socket::udp_socket(io_context& ios, aux::listen_socket_handle ls)
 	: m_socket(ios)
 	, m_ioc(ios)
-	, m_buf(std::make_unique<receive_buffer>())
+	, m_buf(std::make_unique<std::array<receive_buffer, max_read_batch>>())
 	, m_listen_socket(std::move(ls))
 	, m_bind_port(0)
 	, m_abort(true)
@@ -177,13 +177,14 @@ udp_socket::udp_socket(io_context& ios, aux::listen_socket_handle ls)
 
 int udp_socket::read(span<packet> pkts, error_code& ec)
 {
-	auto const num = int(pkts.size());
+	auto const num = std::min(int(pkts.size()), max_read_batch);
 	int ret = 0;
-	packet p;
 
 	while (ret < num)
 	{
+		packet p;
 		int len;
+		auto& buf = (*m_buf)[std::size_t(ret)];
 #if defined TORRENT_WINDOWS && !defined TORRENT_BUILD_SIMULATOR
 		if (m_recv_valid)
 		{
@@ -192,6 +193,7 @@ int udp_socket::read(span<packet> pkts, error_code& ec)
 			// instantiating a select_reactor on this platform. Subsequent
 			// iterations of this loop (draining the rest of a batch) fall
 			// through to the synchronous receive_from() below, same as POSIX.
+			TORRENT_ASSERT(ret == 0);
 			m_recv_valid = false;
 			len = int(m_recv_bytes);
 			p.from = m_recv_from;
@@ -200,7 +202,7 @@ int udp_socket::read(span<packet> pkts, error_code& ec)
 		else
 #endif
 		{
-			len = int(m_socket.receive_from(boost::asio::buffer(*m_buf), p.from, 0, ec));
+			len = int(m_socket.receive_from(boost::asio::buffer(buf), p.from, 0, ec));
 		}
 
 		if (ec == error::would_block
@@ -225,10 +227,14 @@ int udp_socket::read(span<packet> pkts, error_code& ec)
 
 			p.error = ec;
 			p.data = span<char>();
+			pkts[ret] = p;
+			++ret;
+			// stop the batch so the caller can inspect ec after dispatching pkts
+			break;
 		}
 		else
 		{
-			p.data = {m_buf->data(), len};
+			p.data = {buf.data(), len};
 
 			// support packets coming from the SOCKS5 proxy
 			if (active_socks5())
@@ -256,10 +262,8 @@ int udp_socket::read(span<packet> pkts, error_code& ec)
 		pkts[ret] = p;
 		++ret;
 
-		// we only have a single buffer for now, so we can only return a
-		// single packet. In the future though, we could attempt to drain
-		// the socket here, or maybe even use recvmmsg()
-		break;
+		// continue draining up to max_read_batch packets per call so the OS
+		// UDP receive buffer is emptied promptly before per-packet processing
 	}
 
 	return ret;

@@ -190,21 +190,40 @@ struct TORRENT_EXTRA_EXPORT utp_stream
 	void bind(endpoint_type const&, error_code&);
 
 #ifndef BOOST_NO_EXCEPTIONS
+	void set_option(boost::asio::socket_base::receive_buffer_size const& opt)
+	{
+		set_receive_buffer_size(opt.value());
+	}
+
 	template <class SettableSocketOption>
 	void set_option(SettableSocketOption const&) {}
 #endif
+
+	void set_option(boost::asio::socket_base::receive_buffer_size const& opt, error_code&)
+	{
+		set_receive_buffer_size(opt.value());
+	}
 
 	template <class SettableSocketOption>
 	void set_option(SettableSocketOption const&, error_code&) { }
 
 #ifndef BOOST_NO_EXCEPTIONS
+	void get_option(boost::asio::socket_base::receive_buffer_size& opt) const
+	{
+		opt = boost::asio::socket_base::receive_buffer_size(receive_buffer_capacity());
+	}
+
 	template <class GettableSocketOption>
-	void get_option(GettableSocketOption&) {}
+	void get_option(GettableSocketOption&) const {}
 #endif
 
-	template <class GettableSocketOption>
-	void get_option(GettableSocketOption&, error_code&) {}
+	void get_option(boost::asio::socket_base::receive_buffer_size& opt, error_code&) const
+	{
+		opt = boost::asio::socket_base::receive_buffer_size(receive_buffer_capacity());
+	}
 
+	template <class GettableSocketOption>
+	void get_option(GettableSocketOption&, error_code&) const {}
 	void cancel(error_code&)
 	{
 		cancel_handlers(boost::asio::error::operation_aborted);
@@ -219,6 +238,8 @@ struct TORRENT_EXTRA_EXPORT utp_stream
 	bool is_open() const { return m_open; }
 
 	int read_buffer_size() const;
+	int receive_buffer_capacity() const;
+	void set_receive_buffer_size(int size);
 	static void on_read(utp_stream* self, std::size_t bytes_transferred
 		, error_code const& ec, bool shutdown);
 	static void on_write(utp_stream* self, std::size_t bytes_transferred
@@ -651,6 +672,8 @@ struct utp_socket_impl
 
 	void send_deferred_ack();
 	void socket_drained();
+	void pace_resume(time_point now);
+	bool check_pacing(int payload_size);
 
 	void set_userdata(utp_stream* s) { m_userdata = s; }
 	void abort();
@@ -684,6 +707,8 @@ struct utp_socket_impl
 	std::size_t read_some(bool const clear_buffers, error_code& ec);
 	std::size_t write_some(bool const clear_buffers); // Warning: non-blocking
 	int receive_buffer_size() const { return m_receive_buffer_size; }
+	int receive_buffer_capacity() const { return m_receive_buffer_capacity; }
+	void set_receive_buffer_size(int size);
 
 	bool null_buffers() const { return m_null_buffers; }
 
@@ -823,7 +848,7 @@ private:
 	// value, to get the true number of bytes, shift right 16 bits
 	// the value is always >= 0, but the calculations performed on
 	// it in do_ledbat() are signed.
-	std::int64_t m_cwnd = TORRENT_ETHERNET_MTU << 16;
+	std::int64_t m_cwnd = std::int64_t(10) * TORRENT_ETHERNET_MTU * (1 << 16);
 
 	timestamp_history m_delay_hist;
 	timestamp_history m_their_delay_hist;
@@ -836,6 +861,9 @@ private:
 	// the number of bytes we have buffered in m_inbuf
 	std::int32_t m_buffered_incoming_bytes = 0;
 
+	// sender-side token-bucket pacing state
+	time_point m_last_pace_time = clock_type::now();
+	std::int64_t m_pacing_tokens = std::int64_t(16) * TORRENT_ETHERNET_MTU;
 	// the timestamp diff in the last packet received
 	// this is what we'll send back
 	std::uint32_t m_reply_micro = 0;
@@ -871,7 +899,7 @@ private:
 	std::int32_t m_read_buffer_size = 0;
 
 	// max number of bytes to allocate for receive buffer
-	std::int32_t m_receive_buffer_capacity = 1024 * 1024;
+	std::int32_t m_receive_buffer_capacity = 4 * 1024 * 1024;
 
 	// this holds the 3 last delay measurements,
 	// these are the actual corrected delay measurements.
@@ -948,7 +976,7 @@ private:
 
 	// the floor is the largest packet that we have
 	// been able to get through without fragmentation
-	std::uint16_t m_mtu_floor = TORRENT_INET_MIN_MTU - TORRENT_IPV4_HEADER - TORRENT_UDP_HEADER;
+	std::uint16_t m_mtu_floor = 1200;
 
 	// the ceiling is the largest packet that we might
 	// be able to get through without fragmentation.
@@ -971,6 +999,8 @@ private:
 	// the number of packet timeouts we've seen in a row
 	// this affects the packet timeout time
 	std::uint8_t m_num_timeouts = 0;
+	// number of incoming ST_DATA packets received since our last outgoing ACK/packet
+	std::uint8_t m_unacked_packets = 0;
 
 	// this is the cursor into m_delay_sample_hist
 	std::uint8_t m_delay_sample_idx:2;
@@ -1033,6 +1063,11 @@ private:
 	// packet for this connection with a correct ack_nr, confirming that the
 	// other end is not spoofing its source IP
 	bool m_confirmed:1;
+	// true if m_reply_micro has recorded a sample since the last outgoing packet
+	bool m_has_reply_micro:1;
+
+	// true if this socket is queued on utp_socket_manager::m_paced_sockets
+	bool m_paced:1;
 
 	// packets that need to be resent. Points to packets in m_outbuf
 	std::vector<packet*> m_needs_resend;

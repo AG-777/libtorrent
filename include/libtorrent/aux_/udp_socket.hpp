@@ -75,7 +75,7 @@ namespace libtorrent::aux {
 			// unrelated successful receive happened to be from.
 			m_recv_from = udp::endpoint();
 			ADD_OUTSTANDING_ASYNC("udp_socket::async_read");
-			m_socket.async_receive_from(boost::asio::buffer(*m_buf),
+			m_socket.async_receive_from(boost::asio::buffer((*m_buf)[0]),
 				m_recv_from,
 				aux::wrap_allocator(
 					[this, alive = std::weak_ptr<void>(m_alive_token)](
@@ -200,12 +200,13 @@ namespace libtorrent::aux {
 		// this udp_socket being destroyed while a retry is outstanding, the
 		// same hazard async_read()'s completion handler guards against above.
 		template <typename Handler>
-		void poll_writable(Handler&& h)
+		void poll_writable(Handler&& h, int const delay_ms = 1)
 		{
-			m_write_retry_timer.expires_after(milliseconds(100));
+			m_write_retry_timer.expires_after(milliseconds(delay_ms));
 			ADD_OUTSTANDING_ASYNC("udp_socket::poll_writable");
 			m_write_retry_timer.async_wait(
-				[this, alive = std::weak_ptr<void>(m_alive_token), h = std::forward<Handler>(h)](
+				[this, alive = std::weak_ptr<void>(m_alive_token)
+					, h = std::forward<Handler>(h), delay_ms](
 					error_code const& ec) mutable {
 					COMPLETE_ASYNC("udp_socket::poll_writable");
 					if (ec || !alive.lock())
@@ -220,7 +221,7 @@ namespace libtorrent::aux {
 						h(select_ec);
 						return;
 					}
-					poll_writable(std::move(h));
+					poll_writable(std::move(h), std::min(delay_ms * 2, 20));
 				});
 		}
 
@@ -245,8 +246,9 @@ namespace libtorrent::aux {
 
 		io_context& m_ioc;
 
+		static constexpr int max_read_batch = 16;
 		using receive_buffer = std::array<char, 1500>;
-		std::unique_ptr<receive_buffer> m_buf;
+		std::unique_ptr<std::array<receive_buffer, max_read_batch>> m_buf;
 		aux::listen_socket_handle m_listen_socket;
 
 		std::uint16_t m_bind_port;

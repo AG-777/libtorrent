@@ -15,6 +15,7 @@ see LICENSE file.
 
 #include <map>
 #include <functional>
+#include <memory>
 
 #include "libtorrent/aux_/socket_type.hpp"
 #include "libtorrent/session_status.hpp"
@@ -22,6 +23,7 @@ see LICENSE file.
 #include "libtorrent/aux_/session_settings.hpp"
 #include "libtorrent/span.hpp"
 #include "libtorrent/aux_/packet_pool.hpp"
+#include "libtorrent/aux_/deadline_timer.hpp"
 
 namespace libtorrent {
 
@@ -101,6 +103,8 @@ namespace aux {
 		void defer_ack(utp_socket_impl* s);
 		void cancel_deferred_ack(utp_socket_impl* s);
 		void subscribe_drained(utp_socket_impl* s);
+		void subscribe_paced(utp_socket_impl* s);
+		void cancel_paced(utp_socket_impl* s);
 
 		void restrict_mtu(int const mtu)
 		{
@@ -125,6 +129,7 @@ namespace aux {
 		utp_socket_manager& operator=(utp_socket_manager const&) = delete;
 
 	private:
+		void on_pacing_timer(error_code const& ec);
 
 		send_fun_t m_send_fun;
 		incoming_utp_callback_t m_cb;
@@ -155,6 +160,12 @@ namespace aux {
 		// underlying socket. They are notified when the socket
 		// becomes writable again
 		socket_vector_t m_stalled_sockets;
+		// sockets waiting on sender-side pacing budget to send their next burst
+		socket_vector_t m_paced_sockets;
+		socket_vector_t m_pacing_temp_sockets;
+		aux::deadline_timer m_pacing_timer;
+		bool m_pacing_timer_active = false;
+		std::shared_ptr<void> m_alive_token = std::make_shared<char>(0);
 
 		// the last socket we received a packet on
 		utp_socket_impl* m_last_socket = nullptr;

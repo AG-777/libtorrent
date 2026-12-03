@@ -64,6 +64,52 @@ namespace libtorrent::aux {
 		}
 	}
 
+	template <class Socket>
+	void set_udp_socket_buffer_size(Socket& s, session_settings const& sett, error_code& ec)
+	{
+		set_socket_buffer_size(s, sett, ec);
+
+		// All uTP peers, DHT, and UDP trackers share this single UDP socket,
+		// and OS defaults (e.g. 64 KiB on Windows) overflow easily under load.
+		// Unlike TCP (which auto-tunes when left at 0), UDP needs an explicit
+		// buffer size when the user leaves the setting at 0 (system default).
+		constexpr int default_udp_buf_sizes[] = { 4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024 };
+
+		if (sett.get_int(settings_pack::send_socket_buffer_size) == 0)
+		{
+			error_code ignore;
+			typename Socket::send_buffer_size cur;
+			s.get_option(cur, ignore);
+			if (!ignore && cur.value() < default_udp_buf_sizes[0])
+			{
+				for (int const sz : default_udp_buf_sizes)
+				{
+					if (cur.value() >= sz) break;
+					ignore.clear();
+					s.set_option(typename Socket::send_buffer_size(sz), ignore);
+					if (!ignore) break;
+				}
+			}
+		}
+
+		if (sett.get_int(settings_pack::recv_socket_buffer_size) == 0)
+		{
+			error_code ignore;
+			typename Socket::receive_buffer_size cur;
+			s.get_option(cur, ignore);
+			if (!ignore && cur.value() < default_udp_buf_sizes[0])
+			{
+				for (int const sz : default_udp_buf_sizes)
+				{
+					if (cur.value() >= sz) break;
+					ignore.clear();
+					s.set_option(typename Socket::receive_buffer_size(sz), ignore);
+					if (!ignore) break;
+				}
+			}
+		}
+	}
+
 }
 
 #endif

@@ -38,12 +38,16 @@ namespace libtorrent::aux {
 		, m_sett(sett)
 		, m_counters(cnt)
 		, m_ios(ios)
+		, m_pacing_timer(ios)
 		, m_ssl_context(ssl_context)
 	{
 		m_restrict_mtu.fill(65536);
 	}
 
-	utp_socket_manager::~utp_socket_manager() = default;
+	utp_socket_manager::~utp_socket_manager()
+	{
+		m_pacing_timer.cancel();
+	}
 
 	void utp_socket_manager::tick(time_point now)
 	{
@@ -271,6 +275,42 @@ namespace libtorrent::aux {
 		TORRENT_ASSERT(std::find(m_drained_event.begin(), m_drained_event.end(), s)
 			== m_drained_event.end());
 		m_drained_event.push_back(s);
+	}
+
+	void utp_socket_manager::subscribe_paced(utp_socket_impl* s)
+	{
+		TORRENT_ASSERT(std::find(m_paced_sockets.begin(), m_paced_sockets.end(), s)
+			== m_paced_sockets.end());
+		m_paced_sockets.push_back(s);
+		if (!m_pacing_timer_active)
+		{
+			m_pacing_timer_active = true;
+			m_pacing_timer.expires_after(milliseconds(1));
+			m_pacing_timer.async_wait(
+				[this, alive = std::weak_ptr<void>(m_alive_token)](error_code const& ec) {
+					if (ec || !alive.lock()) return;
+					on_pacing_timer(ec);
+				});
+		}
+	}
+
+	void utp_socket_manager::cancel_paced(utp_socket_impl* s)
+	{
+		auto const i = std::find(m_paced_sockets.begin(), m_paced_sockets.end(), s);
+		if (i != m_paced_sockets.end())
+			m_paced_sockets.erase(i);
+	}
+
+	void utp_socket_manager::on_pacing_timer(error_code const&)
+	{
+		m_pacing_timer_active = false;
+		if (m_paced_sockets.empty()) return;
+
+		time_point const now = clock_type::now();
+		m_pacing_temp_sockets.clear();
+		m_paced_sockets.swap(m_pacing_temp_sockets);
+		for (auto const& s : m_pacing_temp_sockets)
+			s->pace_resume(now);
 	}
 
 	void utp_socket_manager::remove_udp_socket(std::weak_ptr<utp_socket_interface> sock)

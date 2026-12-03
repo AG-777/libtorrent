@@ -20,10 +20,10 @@ namespace libtorrent {
 namespace aux {
 
 // timestamp history keeps a history of the lowest timestamps we've
-// seen in the last 20 minutes
+// seen in the last 4 minutes
 struct TORRENT_EXTRA_EXPORT timestamp_history
 {
-	static constexpr int history_size = 20;
+	static constexpr int history_size = 4;
 
 	timestamp_history() = default;
 	bool initialized() const { return m_num_samples != not_initialized; }

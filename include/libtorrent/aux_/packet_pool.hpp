@@ -23,6 +23,7 @@ see LICENSE file.
 #include <cstdlib>
 #include <memory> // for unique_ptr
 #include <vector>
+#include <algorithm>
 
 #ifdef TORRENT_ADDRESS_SANITIZER
 #include <sanitizer/asan_interface.h>
@@ -110,7 +111,7 @@ namespace libtorrent::aux {
 	{
 		int allocate_size;
 
-		explicit packet_slab(int const alloc_size, std::size_t const limit = 10)
+		explicit packet_slab(int const alloc_size, std::size_t const limit = 512)
 			: allocate_size(alloc_size)
 			, m_limit(limit)
 		{
@@ -145,7 +146,8 @@ namespace libtorrent::aux {
 		void decay()
 		{
 			if (m_storage.empty()) return;
-			m_storage.erase(m_storage.end() - 1);
+			std::size_t const trim = std::max<std::size_t>(1, m_storage.size() / 16);
+			m_storage.resize(m_storage.size() - trim);
 		}
 
 	private:
