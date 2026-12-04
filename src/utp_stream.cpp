@@ -1700,13 +1700,13 @@ bool utp_socket_impl::send_pkt(int const flags)
 	int sack = 0;
 	if (m_inbuf.size())
 	{
-		// Clamp SACK length to 252 bytes (largest 4-byte-aligned value that
-		// fits in the 1-byte uTP extension length field; prevents uint8_t
-		// overflow and stream corruption on high-BDP paths > 2040 packets).
+		// Clamp SACK length to 64 bytes (512 packets ahead of the gap,
+		// 4-byte-aligned): prevents uint8_t extension-length overflow on
+		// high-BDP paths while avoiding bloated SACK upload bursts.
 		int const max_sack_size = std::clamp(effective_mtu
 			- int(sizeof(utp_header))
 			- 2 // for sack padding/header
-			- (close_reason ? 6 : 0), 0, 252);
+			- (close_reason ? 6 : 0), 0, 64);
 
 		// the SACK bitfield should ideally fit all
 		// the pieces we have successfully received
@@ -3314,11 +3314,11 @@ bool utp_socket_impl::incoming_packet(span<char const> b
 				if (ph->get_type() == ST_DATA)
 					++m_unacked_packets;
 
-				// Send an ACK at least every 4 data packets to keep the remote
-				// sender smoothly clocked (avoiding large unpaced bursts), and
-				// immediately on initial OOO / gap-filling packets so SACK
-				// fast-retransmit triggers without flooding upload under loss.
-				constexpr std::uint8_t ack_every_n_packets = 4;
+				// Send an ACK at least every 16 data packets to keep the remote
+				// sender clocked without excessive ACK overhead, and immediately
+				// on initial OOO / gap-filling packets so SACK fast-retransmit
+				// triggers promptly without flooding upload under burst loss.
+				constexpr std::uint8_t ack_every_n_packets = 16;
 				if (out_of_order_or_gap_fill || m_unacked_packets >= ack_every_n_packets)
 				{
 					if (m_deferred_ack)

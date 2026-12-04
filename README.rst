@@ -119,7 +119,7 @@ Congestion Control, Pacing & Clocking
 -------------------------------------
 
 * **IW10 & smoother ACK clocking:** Raised initial ``m_cwnd`` from 1 MSS to
-  10 MSS, sends an ACK at least every 4 ``ST_DATA`` packets (and immediately on
+  10 MSS, sends an ACK at least every 16 ``ST_DATA`` packets (and immediately on
   gap-filling packets or the first 3 out-of-order packets, coalescing ongoing
   out-of-order SACKs to avoid upload SACK floods under burst loss), reports the
   minimum ``m_reply_micro`` across coalesced bursts, and shortened
@@ -138,10 +138,10 @@ Congestion Control, Pacing & Clocking
 Reliability & Disconnect Fixes
 ------------------------------
 
-* **SACK length overflow fix:** Clamped SACK extension length to ``252`` bytes
-  (largest 4-byte-aligned value fitting the 1-byte extension length field),
-  preventing ``uint8_t`` wrap-around and stream corruption when reorder spans
-  exceed 2,040 packets on high-BDP paths.
+* **Bounded SACK extension length:** Clamped SACK extension length to ``64``
+  bytes (512 packets ahead of the gap, 4-byte-aligned), preventing ``uint8_t``
+  extension-length overflow on high-BDP paths while keeping upload SACK
+  overhead low under burst loss.
 * **SACK & loss-handling fixes:** Fixed empty-SACK ``min_rtt`` corruption,
   SACK ``acked_bytes`` accumulation, ``experienced_loss()`` sequence number
   bug, ``m_cwnd_full`` stale flag clearing, and expanded per-SACK
