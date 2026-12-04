@@ -73,16 +73,22 @@ namespace libtorrent::aux {
 		// and OS defaults (e.g. 64 KiB on Windows) overflow easily under load.
 		// Unlike TCP (which auto-tunes when left at 0), UDP needs an explicit
 		// buffer size when the user leaves the setting at 0 (system default).
-		constexpr int default_udp_buf_sizes[] = { 4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024 };
+		// Keep the receive buffer bounded (512 KiB: ~14 ms at 300 Mbps, ~4 ms
+		// at 1 Gbps) so local OS queuing stays well below utp_target_delay
+		// (100 ms) and avoids synchronized burst-loss oscillation across many
+		// concurrent uTP peers, while keeping a larger send buffer (4 MiB) for
+		// high-BDP upload bursts.
+		constexpr int default_udp_send_buf_sizes[] = { 4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024 };
+		constexpr int default_udp_recv_buf_sizes[] = { 512 * 1024, 256 * 1024 };
 
 		if (sett.get_int(settings_pack::send_socket_buffer_size) == 0)
 		{
 			error_code ignore;
 			typename Socket::send_buffer_size cur;
 			s.get_option(cur, ignore);
-			if (!ignore && cur.value() < default_udp_buf_sizes[0])
+			if (!ignore && cur.value() < default_udp_send_buf_sizes[0])
 			{
-				for (int const sz : default_udp_buf_sizes)
+				for (int const sz : default_udp_send_buf_sizes)
 				{
 					if (cur.value() >= sz) break;
 					ignore.clear();
@@ -97,9 +103,9 @@ namespace libtorrent::aux {
 			error_code ignore;
 			typename Socket::receive_buffer_size cur;
 			s.get_option(cur, ignore);
-			if (!ignore && cur.value() < default_udp_buf_sizes[0])
+			if (!ignore && cur.value() < default_udp_recv_buf_sizes[0])
 			{
-				for (int const sz : default_udp_buf_sizes)
+				for (int const sz : default_udp_recv_buf_sizes)
 				{
 					if (cur.value() >= sz) break;
 					ignore.clear();

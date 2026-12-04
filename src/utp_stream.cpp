@@ -3279,9 +3279,16 @@ bool utp_socket_impl::incoming_packet(span<char const> b
 			std::uint16_t const prev_ack_nr = m_ack_nr;
 			int const prev_inbuf_size = m_inbuf.size();
 			consume_incoming_data(ph, ptr, payload_size, receive_time);
-			bool const out_of_order_or_gap_fill = (ph->get_type() == ST_DATA)
-				&& (m_inbuf.size() > 0 || prev_inbuf_size > 0
-					|| m_ack_nr != ((prev_ack_nr + 1) & ACK_MASK));
+			// Only force an immediate ACK on gap-fill (m_ack_nr advanced past
+			// buffered packets) or the first 3 OOO packets (so the sender gets
+			// enough SACK bits to trigger fast-retransmit immediately). Ongoing
+			// OOO packets coalesce via defer_ack() / ack_every_n_packets to
+			// avoid a 1-for-1 SACK upload flood under burst loss.
+			bool const gap_fill = (ph->get_type() == ST_DATA)
+				&& (prev_inbuf_size > 0 && m_ack_nr != prev_ack_nr);
+			bool const initial_ooo = (ph->get_type() == ST_DATA)
+				&& (m_inbuf.size() > prev_inbuf_size && m_inbuf.size() <= 3);
+			bool const out_of_order_or_gap_fill = gap_fill || initial_ooo;
 
 			// the parameter to send_pkt tells it if we're acking data
 			// If we are, we'll send an ACK regardless of if we have any
@@ -3309,8 +3316,8 @@ bool utp_socket_impl::incoming_packet(span<char const> b
 
 				// Send an ACK at least every 4 data packets to keep the remote
 				// sender smoothly clocked (avoiding large unpaced bursts), and
-				// immediately on out-of-order or gap-filling packets so SACK
-				// fast-retransmit triggers without waiting for batch drain.
+				// immediately on initial OOO / gap-filling packets so SACK
+				// fast-retransmit triggers without flooding upload under loss.
 				constexpr std::uint8_t ack_every_n_packets = 4;
 				if (out_of_order_or_gap_fill || m_unacked_packets >= ack_every_n_packets)
 				{

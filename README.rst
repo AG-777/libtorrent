@@ -68,8 +68,10 @@ Socket I/O & Buffering
 
 * **Automatic UDP socket buffers:** When ``send_socket_buffer_size`` or
   ``recv_socket_buffer_size`` is left at ``0``, the shared UDP socket
-  automatically requests ``4 MiB`` (falling back to ``2 MiB`` / ``1 MiB``)
-  instead of overflowing tiny OS defaults (such as 64 KiB on Windows).
+  automatically requests ``4 MiB`` for send (falling back to ``2 MiB`` /
+  ``1 MiB``) and ``512 KiB`` for receive (falling back to ``256 KiB``) instead
+  of overflowing tiny OS defaults (such as 64 KiB on Windows) or introducing
+  excessive local receive-side bufferbloat across many concurrent peers.
 * **Batched UDP reads & bounded event turns:** ``udp_socket::read()`` drains up
   to 16 packets per call and ``session_impl::on_udp_packet()`` yields after 64
   packets so deferred ACKs and upper-layer read/write handlers flush promptly.
@@ -118,9 +120,10 @@ Congestion Control, Pacing & Clocking
 
 * **IW10 & smoother ACK clocking:** Raised initial ``m_cwnd`` from 1 MSS to
   10 MSS, sends an ACK at least every 4 ``ST_DATA`` packets (and immediately on
-  out-of-order / gap-filling packets), reports the minimum ``m_reply_micro``
-  across coalesced bursts, and shortened ``timestamp_history`` from 20 to 4
-  minutes.
+  gap-filling packets or the first 3 out-of-order packets, coalescing ongoing
+  out-of-order SACKs to avoid upload SACK floods under burst loss), reports the
+  minimum ``m_reply_micro`` across coalesced bursts, and shortened
+  ``timestamp_history`` from 20 to 4 minutes.
 * **Sender-side token-bucket pacing:** Paces outgoing packets at
   ``2.0x cwnd/RTT`` in slow start and ``1.25x cwnd/RTT`` in congestion
   avoidance via a 1 ms timer, with burst capacity scaled for coarse OS timers
